@@ -47,8 +47,8 @@ _GRIPPER_DOWN_ROLL_W = math.pi
 _GRIPPER_DOWN_PITCH_W = 0.0
 _GRIPPER_DOWN_YAW_OFFSET_RANGE = (-0.15, 0.15)
 
-_SUCCESS_X_RANGE = (-0.05, 0.05)
-_SUCCESS_Y_RANGE = (-0.05, 0.05)
+_SUCCESS_XY_TOLERANCE = 0.02
+_SUCCESS_Z_RANGE = (0.08, 0.10)
 
 _FRANKA_REST_JOINT_POS = {
     "panda_joint1": 0.0,
@@ -177,16 +177,14 @@ class CupStackingStateMachine(StateMachineBase):
         self._rest_ee_pos_w = self._ee_pos_w(robot).clone()
 
     def success_mask(self, env) -> torch.Tensor:
-        """(num_envs,) bool: which envs have the blue cup centered over and above the pink cup."""
-        blue_cup_pos = env.scene[_BLUE_CUP_NAME].data.root_pos_w - env.scene.env_origins
-        pink_cup_pos = env.scene[_PINK_CUP_NAME].data.root_pos_w - env.scene.env_origins
+        """Check the final cup positions against the evaluation limits."""
+        blue = env.scene[_BLUE_CUP_NAME].data.root_pos_w
+        pink = env.scene[_PINK_CUP_NAME].data.root_pos_w
+        offset = blue - pink
 
-        done = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
-        done = torch.logical_and(done, blue_cup_pos[:, 0] < pink_cup_pos[:, 0] + _SUCCESS_X_RANGE[1])
-        done = torch.logical_and(done, blue_cup_pos[:, 0] > pink_cup_pos[:, 0] + _SUCCESS_X_RANGE[0])
-        done = torch.logical_and(done, blue_cup_pos[:, 1] < pink_cup_pos[:, 1] + _SUCCESS_Y_RANGE[1])
-        done = torch.logical_and(done, blue_cup_pos[:, 1] > pink_cup_pos[:, 1] + _SUCCESS_Y_RANGE[0])
-        return done
+        centered = torch.all(offset[:, :2].abs() <= _SUCCESS_XY_TOLERANCE, dim=1)
+        height = offset[:, 2]
+        return centered & (height >= _SUCCESS_Z_RANGE[0]) & (height <= _SUCCESS_Z_RANGE[1])
 
     def check_success(self, env) -> bool:
         """True when every env completed the task."""
