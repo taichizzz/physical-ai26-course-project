@@ -24,15 +24,24 @@ if multiprocessing.get_start_method() != "spawn":
     multiprocessing.set_start_method("spawn", force=True)
 
 import argparse
+import json
 import os
 import signal
 import time
 
 from isaaclab.app import AppLauncher
 
+CUP_STACKING_TASK = "HCIS-CupStacking-SingleArm-v0"
+
 parser = argparse.ArgumentParser(description="State machine data generation for LeIsaac tasks.")
 parser.add_argument("--num_envs", type=int, default=1, help="Number of environments to simulate.")
 parser.add_argument("--task", type=str, required=True, help="Name of the task.")
+parser.add_argument(
+    "--cup_positions",
+    choices=("default", "wide"),
+    default="default",
+    help="Cup Stacking only. Use the original starts or sample a 20 cm square per cup.",
+)
 parser.add_argument("--seed", type=int, default=None, help="Seed for the environment.")
 parser.add_argument("--record", action="store_true", help="Whether to enable record function.")
 parser.add_argument("--step_hz", type=int, default=60, help="Environment stepping rate in Hz.")
@@ -53,6 +62,8 @@ parser.add_argument("--lerobot_dataset_fps", type=int, default=60, help="Lerobot
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
+if args_cli.cup_positions == "wide" and args_cli.task != CUP_STACKING_TASK:
+    parser.error(f"--cup_positions wide requires --task {CUP_STACKING_TASK}")
 
 app_launcher_args = vars(args_cli)
 app_launcher = AppLauncher(app_launcher_args)
@@ -66,13 +77,14 @@ from isaaclab.managers import DatasetExportMode, TerminationTermCfg
 from isaaclab_tasks.utils import parse_env_cfg
 from leisaac.enhance.managers import EnhanceDatasetExportMode, StreamingRecorderManager
 
+from simulator.datagen import cup_positions
 from simulator.datagen.state_machine.cup_stacking import CupStackingStateMachine
 from simulator.datagen.state_machine.cutlery_arrangement import CutleryArrangementStateMachine
 from simulator.datagen.state_machine.toy_blocks_collection import ToyBlocksCollectionStateMachine
 
 # Maps gym task id → (StateMachineClass, device_type)
 TASK_REGISTRY = {
-    "HCIS-CupStacking-SingleArm-v0": (CupStackingStateMachine, "keyboard"),
+    CUP_STACKING_TASK: (CupStackingStateMachine, "keyboard"),
     "HCIS-ToyBlocksCollection-SingleArm-v0": (ToyBlocksCollectionStateMachine, "keyboard"),
     "HCIS-CutleryArrangement-SingleArm-v0": (CutleryArrangementStateMachine, "keyboard"),
 }
@@ -279,6 +291,15 @@ def main():
         os.makedirs(output_dir)
 
     env_cfg = parse_env_cfg(task_name, device=args_cli.device, num_envs=args_cli.num_envs)
+    positions_file = None
+    if task_name == CUP_STACKING_TASK:
+        positions = cup_positions.configure(env_cfg, args_cli.cup_positions)
+        print(f"[Cup Stacking] {positions}")
+        if args_cli.record:
+            positions_file = cup_positions.settings_path(args_cli)
+            if args_cli.resume:
+                cup_positions.check_resume(positions_file, positions)
+
     # Same action space, gravity and gripper settings as scripts/rollout.py.
     env_cfg.use_teleop_device(device)
     env_cfg.seed = args_cli.seed if args_cli.seed is not None else int(time.time())
@@ -294,6 +315,10 @@ def main():
 
     if args_cli.record:
         _replace_recorder_manager(env, env_cfg, args_cli)
+        # LeRobot creates the dataset directory itself.
+        if positions_file is not None and not args_cli.resume:
+            positions_file.parent.mkdir(parents=True, exist_ok=True)
+            positions_file.write_text(json.dumps(positions, indent=2) + "\n")
 
     rate_limiter = RateLimiter(args_cli.step_hz)
 

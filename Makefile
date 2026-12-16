@@ -78,6 +78,8 @@ install-dev: check-uv check-ffmpeg submodules
 
 test:
 	PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run --extra dev pytest \
+		tests/test_cup_positions.py \
+		tests/test_cup_stacking.py \
 		tests/test_external_task_resolver.py \
 		tests/test_rollout_wiring.py \
 		tests/test_object_position_coverage.py \

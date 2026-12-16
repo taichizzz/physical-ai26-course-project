@@ -72,12 +72,18 @@ python scripts/datagen/generate.py \
 | Option | Meaning |
 |---|---|
 | `--task` | One of the three task ids. |
+| `--cup_positions` | Cup Stacking starts at the original positions by default. Use `wide` to sample a 20 × 20 cm square per cup centered on its public evaluation position. |
 | `--num_demos` | Number of attempts, successful or not (required, at least 1). Counted over all environments and rounded up to whole rounds of `--num_envs`. |
 | `--num_envs` | Environments simulated in parallel (default 1); see below. |
 | `--record --use_lerobot_recorder --lerobot_dataset_repo_id ${HF_USER}/<repo_name>` | Record into `datasets/${HF_USER}/<repo_name>`. Without `--record`, the state machine runs and nothing is saved. |
 | `--resume` | Append to an existing dataset with the same id. Its episodes count toward `--num_demos`. |
 | `--seed` | Random seed of the environment; by default the current time. |
 | `--headless` | Run without a window, which is faster. |
+
+For a wide run, add `--cup_positions wide` and use a separate dataset ID such as
+`${HF_USER}/cup-stacking-wide`. On `--resume`, repeat the same position option
+and pick a fresh seed. The script checks `meta/cup_positions.json` before
+appending. Start a new dataset if the file is missing or the settings differ.
 
 In each attempt, the state machine reads the object positions after the reset,
 moves through its phases (for example hover, approach, grasp, lift, move,
