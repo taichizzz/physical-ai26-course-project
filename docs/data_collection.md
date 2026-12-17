@@ -243,6 +243,26 @@ each column is described on the axis pages:
 [Object Poses](object_pose.md), [Image Augmentations](image_augmentation.md),
 [Object Properties](object_property.md).
 
+### Checking Cup Stacking recordings
+
+From the repository root, run the check on a downloaded dataset. Only the
+[verification package](../packages/data_verification) is needed.
+
+```bash
+uv run --no-project --python 3.11 --with ./packages/data_verification python scripts/check_cups.py datasets/${HF_USER}/cup-stacking-demos
+```
+
+Each run saves numbered heatmaps and JSON in a new folder under
+`outputs/cup-checks/`. Each cup gets a 3 × 3 grid over its public test area.
+We count a square after two saved starts. The separate lighting map groups
+starts by brightness and color temperature. Gaps are expected in a short pilot.
+
+Add `--wide datasets/${HF_USER}/cup-stacking-wide` to check both datasets.
+After evaluation, append `--rollouts default.jsonl wide.jsonl` with the paths
+to the matching logs. With equal demo counts and matching trials, `paired.json`
+shows how often each model succeeded on the same starts, grouped by the
+default dataset's position coverage.
+
 ## 6. Troubleshooting
 
 **Background**

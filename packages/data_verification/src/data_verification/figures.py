@@ -15,7 +15,7 @@ from .axes.image_augmentation.coverage import LightingCheck, LightingComparison
 from .axes.object_pose.compare import ObjectPositionComparison
 from .axes.object_pose.coverage import ObjectPositionCheck
 
-ANNOTATE_MAX = 0  # no numbers inside cells (too crowded); counts are read from the colorbar
+ANNOTATE_MAX = 12
 BELOW, COVERED, UNSAMPLED = "#e8a0a0", "#6bb26b", "#dddddd"
 
 # One cell: (x0, x1, y0, y1, ...values)
@@ -42,8 +42,18 @@ def _draw(ax, rects: list[Rect], colors: list, texts: list[str] | None, inside: 
     ax.set_ylim(y0, y1)
     ax.add_patch(Rectangle((inside[0], inside[2]), inside[1] - inside[0], inside[3] - inside[2], fill=False, edgecolor="black", linewidth=1.2))
     if texts:
-        for (a, b, c, d), text in zip(rects, texts):
-            ax.text((a + b) / 2, (c + d) / 2, text, ha="center", va="center", fontsize=8)
+        from matplotlib.colors import to_rgb
+
+        for (left, right, low, high), text, fill in zip(rects, texts, colors):
+            r, g, b = to_rgb(fill)
+            ink = "white" if 0.299 * r + 0.587 * g + 0.114 * b < 0.5 else "black"
+            ax.text(
+                (left + right) / 2, (low + high) / 2, text, ha="center", va="center",
+                fontsize=12 if len(rects) <= 9 else 8, color=ink,
+            )
+        if len(rects) <= 9:
+            ax.set_xticks(sorted({x for rect in rects for x in rect[:2]}))
+            ax.set_yticks(sorted({y for rect in rects for y in rect[2:]}))
     ax.set_xlabel(labels[0])
     ax.set_ylabel(labels[1])
 
@@ -94,7 +104,7 @@ def _counts_panel(fig, ax, cells: list[tuple[Rect, int]], minimum: int, inside: 
     rects = [r for r, _ in cells]
     _draw(ax, rects, [_count_color(n, minimum, top) for _, n in cells], [str(n) for _, n in cells] if annotate else None, inside, labels)
     met = sum(n >= minimum for _, n in cells)
-    ax.set_title(f"{title}\n{met}/{len(cells)} cells met (>= {minimum})", fontsize=10)
+    ax.set_title(f"{title}\n{met}/{len(cells)} cells have at least {minimum} episodes", fontsize=10)
     _count_colorbar(fig, ax, minimum, top)
 
 
@@ -146,13 +156,14 @@ def _clear(directory: Path) -> None:
             old.unlink()
 
 
-def save_figures(store_root: Path, result, checks: bool = True, comparisons: bool = True) -> list[Path]:
+def save_figures(store_root: Path, result, checks: bool = True, comparisons: bool = True, label: str = "") -> list[Path]:
     """Write the figures of a ``VerifyResult``, replacing the earlier ones of the same kind; returns their paths.
 
     Dataset checks go to ``<store_root>/figures/``, rollout comparisons to ``<store_root>/figures/compare/``;
     ``checks=False`` (``compare``) leaves the first kind alone, ``comparisons=False`` (``verify``) the second.
     """
     out, compare_out = figure_dir(store_root), compare_figure_dir(store_root)
+    prefix = f"{label} · " if label else ""
     if checks:
         _clear(out)
     if comparisons:
@@ -167,7 +178,7 @@ def save_figures(store_root: Path, result, checks: bool = True, comparisons: boo
                     inside = (*t.x_range, *t.y_range)
                     paths.append(_dataset_figure(
                         cells, t.min_episodes_per_cell, inside, ("x (m)", "y (m)"),
-                        f"{t.object_name}: episodes per cell ({t.cells_covered}/{t.cells_total} covered)", annotate,
+                        f"{prefix}{t.object_name} starts", annotate,
                         out / f"{check.spec}__{t.object_name}.png",
                     ))
             elif isinstance(axis, LightingCheck):
@@ -177,7 +188,7 @@ def save_figures(store_root: Path, result, checks: bool = True, comparisons: boo
                     annotate = len(t.counts) <= ANNOTATE_MAX and len(t.counts[0]) <= ANNOTATE_MAX
                     paths.append(_dataset_figure(
                         cells, r.min_episodes, (float(r.i0), float(r.i1), float(r.t0), float(r.t1)), ("intensity", "color temperature (K)"),
-                        f"{t.light}: episodes per cell ({t.cells_covered}/{t.cells_total} covered)", annotate,
+                        f"{prefix}{t.light} at the start of each episode", annotate,
                         out / f"{check.spec}__{t.light}.png",
                     ))
     for comparison in result.comparisons if comparisons else []:
@@ -191,7 +202,7 @@ def save_figures(store_root: Path, result, checks: bool = True, comparisons: boo
                     x0, x1, y0, y1 = o.requirement_area
                     paths.append(_comparison_figure(
                         [(rect(c), c.episodes) for c in rows], [(rect(c), c.runs, c.successes) for c in rows],
-                        o.min_episodes, (x0, x1, y0, y1), ("x (m)", "y (m)"), o.object_name, annotate,
+                        o.min_episodes, (x0, x1, y0, y1), ("x (m)", "y (m)"), prefix + o.object_name, annotate,
                         compare_out / f"{stem}__{o.object_name}.png",
                     ))
             elif isinstance(axis, LightingComparison):
@@ -206,7 +217,7 @@ def save_figures(store_root: Path, result, checks: bool = True, comparisons: boo
                     annotate = r.ni <= ANNOTATE_MAX and r.nt <= ANNOTATE_MAX and all(c.inside for c in light.cells.values())
                     paths.append(_comparison_figure(
                         [(rect, e) for rect, e, _, _ in rows], [(rect, n, s) for rect, _, n, s in rows],
-                        r.min_episodes, (float(r.i0), float(r.i1), float(r.t0), float(r.t1)), ("intensity", "color temperature (K)"), light.light, annotate,
+                        r.min_episodes, (float(r.i0), float(r.i1), float(r.t0), float(r.t1)), ("intensity", "color temperature (K)"), prefix + light.light, annotate,
                         compare_out / f"{stem}__{light.light}.png",
                     ))
     return paths

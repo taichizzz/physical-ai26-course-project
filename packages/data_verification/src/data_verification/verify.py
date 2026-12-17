@@ -17,7 +17,8 @@ result (the runs and the Comparison) is written to findings/<spec>__<rollout>.tt
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from decimal import Decimal
 from pathlib import Path
 
 from rdflib import RDF, XSD, Graph, Literal, URIRef
@@ -27,6 +28,23 @@ from . import registry
 from .report import MAX_FINDING_LINES, MAX_HINT_LINES, cap
 from .store import Store, StoreError, build_spec, drop_spec, load_spec, now, ontology, read_rollout, source_changes, write_graph
 from .verifier import AxisCheck, AxisComparison, Finding, Verifier, core_graph, pct, rate, run_shacl
+
+
+def _report_data(value):
+    """Keep RDF graphs out of JSON and preserve the counts in lighting grids."""
+    if is_dataclass(value):
+        return {f.name: _report_data(getattr(value, f.name)) for f in fields(value) if f.name != "derived"}
+    if isinstance(value, dict):
+        # asdict reconstructs Counters from (key, value) pairs and counts the pairs.
+        return {
+            (",".join(map(str, key)) if isinstance(key, tuple) else key): _report_data(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return type(value)(_report_data(item) for item in value)
+    if isinstance(value, Decimal):
+        return float(value)
+    return value
 
 
 @dataclass
@@ -45,8 +63,7 @@ class CheckReport:
         return not self.errors and not self.violations
 
     def to_dict(self) -> dict:
-        result = asdict(self)
-        result["axes"] = [{k: v for k, v in asdict(a).items() if k != "derived"} for a in self.axes]
+        result = _report_data(self)
         result["passed"] = self.passed
         return result
 
@@ -84,9 +101,8 @@ class RolloutComparison:
         return [Finding("Info", line.strip(), [], axis.axis) for axis in self.axes for line in axis.hint_lines() if line.strip()]
 
     def to_dict(self) -> dict:
-        result = asdict(self)
+        result = _report_data(self)
         result.pop("statuses")
-        result["axes"] = [{k: v for k, v in asdict(a).items() if k != "derived"} for a in self.axes]
         result.update(passed=self.passed, fully_covered=self.fully_covered, hints=self.hint_lines())
         return result
 
