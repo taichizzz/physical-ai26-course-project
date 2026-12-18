@@ -21,7 +21,8 @@ def save_json(path, data):
 def check_dataset(dataset: Path, output: Path, mode: str | None = None):
     info = json.loads((dataset / "meta/info.json").read_text())
     settings = dataset / "meta/cup_positions.json"
-    if mode and settings.exists() and json.loads(settings.read_text())["mode"] != mode:
+    allowed = ("wide", "wide12") if mode == "wide" else (mode,)
+    if mode and settings.exists() and json.loads(settings.read_text())["mode"] not in allowed:
         raise ValueError(f"Expected the {mode} dataset at {dataset}. Check meta/cup_positions.json.")
 
     store, data = ingest_dataset(dataset, output, name=mode)
@@ -128,7 +129,7 @@ def paired_counts(default: RolloutComparison, wide: RolloutComparison):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="One dataset, or the default dataset when comparing")
-    parser.add_argument("--wide", type=Path, help="Second dataset recorded with --cup_positions wide")
+    parser.add_argument("--wide", type=Path, help="Second dataset recorded with --cup_positions wide or wide12")
     parser.add_argument(
         "--rollouts", nargs="+", type=Path, metavar="LOG", help="One log per dataset, in the same order"
     )

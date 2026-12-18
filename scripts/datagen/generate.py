@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import signal
+import sys
 import time
 
 from isaaclab.app import AppLauncher
@@ -38,9 +39,27 @@ parser.add_argument("--num_envs", type=int, default=1, help="Number of environme
 parser.add_argument("--task", type=str, required=True, help="Name of the task.")
 parser.add_argument(
     "--cup_positions",
+    choices=("default", "wide", "wide12"),
+    default="default",
+    help="Cup Stacking only. Use the original starts, a 20 cm square (wide), or a 24 cm square (wide12) per cup.",
+)
+parser.add_argument(
+    "--cup_lighting",
     choices=("default", "wide"),
     default="default",
-    help="Cup Stacking only. Use the original starts or sample a 20 cm square per cup.",
+    help="Cup Stacking only. Use default recording lighting or randomize across 2000-9000 intensity and 2800-7000 K.",
+)
+parser.add_argument(
+    "--cup_timing",
+    choices=("fixed", "adaptive"),
+    default="fixed",
+    help="Cup Stacking only. Use fixed phase durations or advance reach, approach, and carry phases on arrival.",
+)
+parser.add_argument(
+    "--attempt_log",
+    type=str,
+    default=None,
+    help="Optional JSONL path to log start positions, lighting, step count, and pass/fail for every attempt.",
 )
 parser.add_argument("--seed", type=int, default=None, help="Seed for the environment.")
 parser.add_argument("--record", action="store_true", help="Whether to enable record function.")
@@ -62,8 +81,13 @@ parser.add_argument("--lerobot_dataset_fps", type=int, default=60, help="Lerobot
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
-if args_cli.cup_positions == "wide" and args_cli.task != CUP_STACKING_TASK:
-    parser.error(f"--cup_positions wide requires --task {CUP_STACKING_TASK}")
+if args_cli.task != CUP_STACKING_TASK:
+    if args_cli.cup_positions != "default":
+        parser.error(f"--cup_positions {args_cli.cup_positions} requires --task {CUP_STACKING_TASK}")
+    if args_cli.cup_lighting != "default":
+        parser.error(f"--cup_lighting {args_cli.cup_lighting} requires --task {CUP_STACKING_TASK}")
+    if args_cli.cup_timing != "fixed":
+        parser.error(f"--cup_timing {args_cli.cup_timing} requires --task {CUP_STACKING_TASK}")
 
 app_launcher_args = vars(args_cli)
 app_launcher = AppLauncher(app_launcher_args)
@@ -205,6 +229,39 @@ def _any_object_fell(env, object_names, z_threshold: float) -> bool:
     return False
 
 
+def _capture_start_factors(env, env_cfg) -> list[dict | None]:
+    """Capture per-env start object positions and lighting right after reset."""
+    if not hasattr(env, "scene"):
+        return [None] * env.num_envs
+    from simulator.utils.rollout_log import start_factors
+
+    return start_factors(env.scene, env_cfg, range(env.num_envs))
+
+
+def _capture_object_positions(env, env_cfg) -> list[dict | None]:
+    """Capture per-env tracked object positions relative to env origins."""
+    if not hasattr(env, "scene"):
+        return [None] * env.num_envs
+    from simulator.utils.rollout_log import object_positions
+
+    pos = object_positions(env.scene, range(env.num_envs), getattr(env_cfg, "tracked_object_names", None))
+    return [{name: values[i] for name, values in pos.items()} for i in range(env.num_envs)]
+
+
+def _open_attempt_log(args, seed):
+    path = cup_positions.attempt_log_path(args)
+    if path is None:
+        return None
+    header = {"task": args.task, "seed": seed, "num_envs": args.num_envs, "record": args.record}
+    if args.task == CUP_STACKING_TASK:
+        header.update(
+            cup_positions=args.cup_positions,
+            cup_lighting=args.cup_lighting,
+            cup_timing=args.cup_timing,
+        )
+    return cup_positions.AttemptLogWriter(path, header, append=args.resume)
+
+
 def _on_episode_done(
     env,
     sm,
@@ -214,6 +271,13 @@ def _on_episode_done(
     resume_recorded_demo_count,
     current_recorded_demo_count,
     start_record_state,
+    attempt_logger=None,
+    attempt_start=1,
+    aborted_fall=False,
+    fallen_mask=None,
+    current_start_factors=None,
+    env_cfg=None,
+    round_steps=None,
 ):
     """Handle end-of-episode logic.
 
@@ -222,11 +286,9 @@ def _on_episode_done(
     """
     total_episodes = len(episodes)
 
-    try:
-        success_mask = sm.success_mask(env).bool()
-    except Exception as e:
-        print("Success check failed:", e)
-        success_mask = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    success_mask = sm.success_mask(env).bool()
+    if fallen_mask is not None:
+        success_mask = success_mask & ~fallen_mask
     successes = success_mask.tolist()
     success = any(successes)
 
@@ -256,6 +318,26 @@ def _on_episode_done(
             env.recorder_manager.exported_successful_episode_count + resume_recorded_demo_count
         )
         print(f"Recorded {current_recorded_demo_count} successful demonstrations.")
+
+    # Log attempt outcome before resetting so final object positions reflect the end of the episode.
+    if attempt_logger is not None:
+        aborted_falls = fallen_mask.tolist() if fallen_mask is not None else [aborted_fall] * env.num_envs
+        final_positions = _capture_object_positions(env, env_cfg)
+        total_steps = getattr(sm, "total_steps", None)
+        steps = round_steps if (round_steps is not None and round_steps > 0) else total_steps
+        phase_steps = getattr(sm, "phase_steps", None)
+        factors_list = current_start_factors if current_start_factors is not None else [None] * env.num_envs
+        for env_id, ok in enumerate(successes):
+            attempt_logger.write_attempt(
+                attempt=attempt_start + env_id,
+                env_id=env_id,
+                status="succeeded" if ok else "failed",
+                steps=steps,
+                aborted_fall=bool(aborted_falls[env_id]),
+                factors=factors_list[env_id] if env_id < len(factors_list) else None,
+                final_object_position=final_positions[env_id] if env_id < len(final_positions) else None,
+                phase_steps=phase_steps,
+            )
 
     # RecorderManager exports the episode from its pre-reset hook.  In
     # particular, LeRobotRecorderManager.finalize() only finalizes the dataset
@@ -293,7 +375,12 @@ def main():
     env_cfg = parse_env_cfg(task_name, device=args_cli.device, num_envs=args_cli.num_envs)
     positions_file = None
     if task_name == CUP_STACKING_TASK:
-        positions = cup_positions.configure(env_cfg, args_cli.cup_positions)
+        positions = cup_positions.configure(
+            env_cfg,
+            args_cli.cup_positions,
+            lighting=args_cli.cup_lighting,
+            timing=args_cli.cup_timing,
+        )
         print(f"[Cup Stacking] {positions}")
         if args_cli.record:
             positions_file = cup_positions.settings_path(args_cli)
@@ -311,41 +398,68 @@ def main():
     is_direct_env = "Direct" in task_name
     _configure_env_cfg(env_cfg, args_cli, is_direct_env, output_dir, output_file_name)
 
+    if args_cli.attempt_log and not args_cli.resume and os.path.exists(args_cli.attempt_log):
+        raise FileExistsError(
+            f"Attempt log already exists: {args_cli.attempt_log}. Choose a new path or pass --resume."
+        )
+
     env: ManagerBasedRLEnv | DirectRLEnv = gym.make(task_name, cfg=env_cfg).unwrapped
 
     if args_cli.record:
         _replace_recorder_manager(env, env_cfg, args_cli)
+
+    attempt_logger = None
+    successes = None
+    try:
         # LeRobot creates the dataset directory itself.
         if positions_file is not None and not args_cli.resume:
             positions_file.parent.mkdir(parents=True, exist_ok=True)
             positions_file.write_text(json.dumps(positions, indent=2) + "\n")
 
+        if hasattr(env, "initialize"):
+            env.initialize()
+        sm = SMClass(timing=args_cli.cup_timing) if task_name == CUP_STACKING_TASK else SMClass()
+        sm.setup(env)
+        env.reset()
+        sm.reset()
+
+        recorded = 0
+        if args_cli.record and args_cli.resume:
+            recorded = env.recorder_manager._dataset_file_handler.get_num_episodes()
+            print(f"Resume recording from existing dataset file with {recorded} demonstrations.")
+        if recorded >= len(episodes):
+            print(f"Already recorded {recorded} demonstrations. Nothing to do.")
+        else:
+            attempt_logger = _open_attempt_log(args_cli, env_cfg.seed)
+            successes = _collect(env, env_cfg, sm, episodes, recorded, attempt_logger)
+    finally:
+        try:
+            if args_cli.record and hasattr(env.recorder_manager, "finalize"):
+                env.recorder_manager.finalize()
+        finally:
+            if attempt_logger is not None:
+                attempt_logger.close()
+
+    # Isaac Sim can exit with code 0 on close, masking an earlier error.
+    if successes is not None:
+        print(f"Successful episodes: {successes}", flush=True)
+    env.close()
+    simulation_app.close()
+
+
+def _collect(env, env_cfg, sm, episodes, resume_recorded_demo_count, attempt_logger):
     rate_limiter = RateLimiter(args_cli.step_hz)
-
-    if hasattr(env, "initialize"):
-        env.initialize()
-
-    # one-time state machine setup (e.g. FK calibration)
-    sm = SMClass()
-    sm.setup(env)
-    env.reset()
-    sm.reset()
-
     fall_check_object_names = tuple(getattr(sm, "task_object_names", ()))
-
-    resume_recorded_demo_count = 0
-    if args_cli.record and args_cli.resume:
-        resume_recorded_demo_count = env.recorder_manager._dataset_file_handler.get_num_episodes()
-        print(f"Resume recording from existing dataset file with {resume_recorded_demo_count} demonstrations.")
     current_recorded_demo_count = resume_recorded_demo_count
+    next_episode_idx = resume_recorded_demo_count + 1
 
-    next_episode_idx = min(resume_recorded_demo_count, len(episodes))
-    if next_episode_idx >= len(episodes):
-        print(f"Resume count {next_episode_idx} ≥ total episodes {len(episodes)}; nothing to do.")
-        env.close()
-        simulation_app.close()
-        return
-    next_episode_idx += 1
+    current_start_factors = _capture_start_factors(env, env_cfg) if attempt_logger is not None else None
+    attempt_counter = attempt_logger.next_attempt if attempt_logger is not None else 1
+    aborted_fall = False
+    round_fallen = None
+    if hasattr(sm, "fallen_mask"):
+        round_fallen = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    round_steps = 0
 
     start_record_state = False
     interrupted = False
@@ -358,9 +472,11 @@ def main():
 
     original_sigint_handler = signal.signal(signal.SIGINT, signal_handler)
     cnt = 1
-    success_ID = []
+    successful_episodes = []
     try:
-        while simulation_app.is_running() and not simulation_app.is_exiting() and not interrupted:
+        while not interrupted:
+            if not simulation_app.is_running() or simulation_app.is_exiting():
+                raise RuntimeError("Simulator stopped before collection finished.")
             with torch.inference_mode():
                 if sm.is_episode_done:
                     (
@@ -378,16 +494,30 @@ def main():
                         resume_recorded_demo_count,
                         current_recorded_demo_count,
                         start_record_state,
+                        attempt_logger=attempt_logger,
+                        attempt_start=attempt_counter,
+                        aborted_fall=aborted_fall,
+                        fallen_mask=round_fallen,
+                        current_start_factors=current_start_factors,
+                        env_cfg=env_cfg,
+                        round_steps=round_steps,
                     )
                     for success in successes:
                         if success:
                             print(f"\033[92m[Data Usage]{cnt}/{len(episodes)} success.\033[0m")
-                            success_ID.append(cnt)
+                            successful_episodes.append(cnt)
                         else:
                             print(f"\033[91m[Data Usage]{cnt}/{len(episodes)} fail.\033[0m")
                         cnt += 1
+                    attempt_counter += len(successes)
+                    round_steps = 0
+                    aborted_fall = False
+                    if round_fallen is not None:
+                        round_fallen.zero_()
                     if should_break:
                         break
+                    if attempt_logger is not None:
+                        current_start_factors = _capture_start_factors(env, env_cfg)
                 else:
                     if not start_record_state:
                         if args_cli.record:
@@ -398,35 +528,27 @@ def main():
                     actions = sm.get_action(env)
                     env.step(actions)
                     sm.advance()
+                    round_steps += 1
 
-                    if fall_check_object_names and _any_object_fell(
+                    if round_fallen is not None:
+                        round_fallen |= sm.fallen_mask(env)
+                        if round_fallen.all().item():
+                            print("[INFO] A cup fell in every environment. Ending the round.")
+                            sm._episode_done = True
+                    elif fall_check_object_names and _any_object_fell(
                         env, fall_check_object_names, _FALL_THRESHOLD_Z
                     ):
                         print(
                             "[INFO] Task object fell off the table; aborting this "
                             "episode and skipping to next."
                         )
+                        aborted_fall = True
                         sm._episode_done = True
 
-                if rate_limiter:
-                    rate_limiter.sleep(env)
-
-            if interrupted:
-                break
-    except Exception as e:
-        import traceback
-
-        print(f"\n[ERROR] An error occurred: {e}\n")
-        traceback.print_exc()
-        print("[INFO] Cleaning up resources...")
+                rate_limiter.sleep(env)
     finally:
         signal.signal(signal.SIGINT, original_sigint_handler)
-        if args_cli.record and hasattr(env.recorder_manager, "finalize"):
-            env.recorder_manager.finalize()
-        env.close()
-        simulation_app.close()
-
-    print(f"Successful episodes: {success_ID}")
+    return successful_episodes
 
 
 if __name__ == "__main__":
@@ -435,6 +557,10 @@ if __name__ == "__main__":
     except Exception:
         import traceback
 
-        traceback.print_exc()
-        # Isaac Sim can hang on shutdown after an error; exit hard so the shell sees the failure.
-        os._exit(1)
+        try:
+            traceback.print_exc()
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            # Isaac Sim can hang on shutdown after an error.
+            os._exit(1)

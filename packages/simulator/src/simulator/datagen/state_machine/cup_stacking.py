@@ -49,6 +49,27 @@ _GRIPPER_DOWN_YAW_OFFSET_RANGE = (-0.15, 0.15)
 
 _SUCCESS_XY_TOLERANCE = 0.02
 _SUCCESS_Z_RANGE = (0.08, 0.10)
+# Leave a margin below the 0.875 m counter so a tipped cup stays in play.
+_FALL_Z_THRESHOLD = 0.80
+
+TIMING_MODES = ("fixed", "adaptive")
+_FIXED_EVENTS_DT = (160, 80, 20, 100, 120, 40, 80)
+# Step caps per phase; worst-case sum = 940 steps = 15.7 s at 60 Hz (< 20 s eval limit),
+# allowing ~0.52 m+ reaches and ~0.50 m+ carries at ~0.13 m/s.
+_ADAPTIVE_EVENTS_DT = (280, 120, 20, 100, 300, 40, 80)
+# Only Phases 0 (hover above blue), 1 (approach blue), and 4 (carry above pink) have stationary,
+# physically reachable EE targets. Phase 2 closes/holds grip, Phase 3 targets blue_cup_pos_w + 0.25
+# which rises continuously with the hand, Phase 5 targets pink_cup_pos_w + 0.09 while the held cup
+# physically rests higher on pink (ee_z ~= pink_z + 0.17), and Phase 6 lifts away to let the stack
+# settle, so Phases 2, 3, 5, and 6 must stay fixed durations.
+_ADAPTIVE_EARLY_PHASES = frozenset({0, 1, 4})
+# 2 cm position tolerance: the arm settles ~6-8 mm off target, so 5 mm would stall.
+_ARRIVAL_POS_TOL = 0.02
+# 0.5 mm/step (~3 cm/s at 60 Hz) computed from consecutive body_pos_w reads so no extra
+# IsaacLab velocity attribute is required.
+_ARRIVAL_STEP_TOL = 0.0005
+# Prevents premature phase skipping on step 0.
+_MIN_ADAPTIVE_STEPS = 5
 
 _FRANKA_REST_JOINT_POS = {
     "panda_joint1": 0.0,
@@ -108,16 +129,22 @@ class CupStackingStateMachine(StateMachineBase):
     returning actions.
     """
 
-    MAX_STEPS: int = 720
+    MAX_STEPS: int = 960
 
-    def __init__(self) -> None:
+    def __init__(self, timing: str = "fixed") -> None:
+        if timing not in TIMING_MODES:
+            raise ValueError(f"Unknown cup timing mode: {timing!r}")
+        self._timing: str = timing
         self._step_count: int = 0
+        self._total_steps: int = 0
         self._episode_done: bool = False
         self._ee_body_idx: int = -1
         self._jacobi_body_idx: int = -1
         self._arm_joint_ids: list[int] = []
         self._jacobi_joint_ids: list[int] = []
         self._initial_ee_pos_w: torch.Tensor | None = None
+        self._prev_ee_pos_w: torch.Tensor | None = None
+        self._phase_arrived: bool = False
         self._rest_ee_pos_w: torch.Tensor | None = None
         self._rest_joint_pos: torch.Tensor | None = None
         self._home_start_pos: torch.Tensor | None = None
@@ -128,15 +155,8 @@ class CupStackingStateMachine(StateMachineBase):
         self._gripper_down_yaw_w: torch.Tensor | None = None
         self._gripper_down_yaw_offset_w: torch.Tensor | None = None
         self._event: int = 0
-        self._events_dt = [
-            160,  # Phase 0: Move above the blue cup
-            80,  # Phase 1: Approach down to the blue cup
-            20,  # Phase 2: Close gripper to grasp
-            100,  # Phase 3: Lift blue cup upward
-            120,  # Phase 4: Move blue cup above the pink cup
-            40,  # Phase 5: Lower/place and release
-            80,  # Phase 6: Move up and away
-        ]
+        self._events_dt = list(_FIXED_EVENTS_DT if timing == "fixed" else _ADAPTIVE_EVENTS_DT)
+        self._phase_steps: list[int] = [0] * len(self._events_dt)
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
@@ -190,6 +210,13 @@ class CupStackingStateMachine(StateMachineBase):
         """True when every env completed the task."""
         return bool(self.success_mask(env).all().item())
 
+    def fallen_mask(self, env) -> torch.Tensor:
+        """Check both cups against the counter height in each environment."""
+        origin_z = env.scene.env_origins[:, 2]
+        blue_z = env.scene[_BLUE_CUP_NAME].data.root_pos_w[:, 2] - origin_z
+        pink_z = env.scene[_PINK_CUP_NAME].data.root_pos_w[:, 2] - origin_z
+        return (blue_z < _FALL_Z_THRESHOLD) | (pink_z < _FALL_Z_THRESHOLD)
+
     def pre_step(self, env) -> None:
         """No direct joint override is needed for the cup-stacking phases."""
 
@@ -223,12 +250,30 @@ class CupStackingStateMachine(StateMachineBase):
         else:
             target_pos_w, gripper_cmd = self._phase_lift_away(pink_cup_pos_w, num_envs, device)
 
+        if self._timing == "adaptive":
+            ee_pos_w = self._ee_pos_w(robot)
+            if (
+                self._event in _ADAPTIVE_EARLY_PHASES
+                and self._step_count >= _MIN_ADAPTIVE_STEPS
+                and self._prev_ee_pos_w is not None
+            ):
+                pos_err = torch.linalg.norm(target_pos_w - ee_pos_w, dim=-1)
+                step_move = torch.linalg.norm(ee_pos_w - self._prev_ee_pos_w, dim=-1)
+                self._phase_arrived = bool(
+                    torch.all((pos_err <= _ARRIVAL_POS_TOL) & (step_move <= _ARRIVAL_STEP_TOL)).item()
+                )
+            else:
+                self._phase_arrived = False
+            self._prev_ee_pos_w = ee_pos_w.clone()
+
         return self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
 
     def _phase_move_above_target(self, blue_cup_pos_w, num_envs, device):
         target_pos_w = blue_cup_pos_w.clone()
         target_pos_w[:, 2] += _HOVER_Z_OFFSET
-        if self._initial_ee_pos_w is not None:
+        # In adaptive mode, skip the linear ramp because _clamp_delta already caps EE step speed;
+        # a 280-step linear ramp would stall near starts and block early arrival.
+        if self._timing == "fixed" and self._initial_ee_pos_w is not None:
             denom = max(self._events_dt[0] - 1, 1)
             alpha = min(self._step_count / denom, 1.0)
             target_pos_w = (1.0 - alpha) * self._initial_ee_pos_w + alpha * target_pos_w
@@ -271,20 +316,34 @@ class CupStackingStateMachine(StateMachineBase):
             return
 
         self._step_count += 1
-        if self._step_count < self._events_dt[self._event]:
+        self._total_steps += 1
+        self._phase_steps[self._event] += 1
+        reached_limit = self._step_count >= self._events_dt[self._event]
+        arrived_early = (
+            self._timing == "adaptive"
+            and self._event in _ADAPTIVE_EARLY_PHASES
+            and self._phase_arrived
+        )
+        if not (reached_limit or arrived_early):
             return
 
         self._event += 1
         self._step_count = 0
+        self._phase_arrived = False
+        self._prev_ee_pos_w = None
         if self._event >= len(self._events_dt):
             self._episode_done = True
 
     def reset(self) -> None:
         """Reset per-episode state while keeping setup-time Franka calibration."""
         self._step_count = 0
+        self._total_steps = 0
         self._episode_done = False
         self._event = 0
         self._initial_ee_pos_w = None
+        self._prev_ee_pos_w = None
+        self._phase_arrived = False
+        self._phase_steps = [0] * len(self._events_dt)
         self._home_start_pos = None
         self._blue_lift_target_w = None
         self._pink_above_target_w = None
@@ -408,3 +467,15 @@ class CupStackingStateMachine(StateMachineBase):
     @property
     def step_count(self) -> int:
         return self._step_count
+
+    @property
+    def timing(self) -> str:
+        return self._timing
+
+    @property
+    def total_steps(self) -> int:
+        return self._total_steps
+
+    @property
+    def phase_steps(self) -> list[int]:
+        return list(self._phase_steps)

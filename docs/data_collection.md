@@ -72,35 +72,37 @@ python scripts/datagen/generate.py \
 | Option | Meaning |
 |---|---|
 | `--task` | One of the three task ids. |
-| `--cup_positions` | Cup Stacking starts at the original positions by default. Use `wide` to sample a 20 × 20 cm square per cup centered on its public evaluation position. |
+| `--cup_positions` | Cup Stacking starts at the original positions by default. Use `wide` to sample a 20 × 20 cm square or `wide12` for a 24 × 24 cm square per cup centered on its public evaluation position. |
+| `--cup_lighting` | Cup Stacking only. `default` keeps the original lighting. `wide` varies the intensity from 2000 to 9000 and the color temperature from 2800 to 7000 K. |
+| `--cup_timing` | Cup Stacking only. `fixed` keeps the original timing. `adaptive` lets the arm finish the reach, approach and carry phases early once it settles at the target. |
+| `--attempt_log` | Optional JSONL path to log start positions, lighting, step count, and pass/fail for every attempt (refuses to overwrite an existing file without `--resume`). Cup Stacking `--record` runs also write `meta/attempts.jsonl` (or `<dataset_file>.attempts.jsonl`) by default. |
 | `--num_demos` | Number of attempts, successful or not (required, at least 1). Counted over all environments and rounded up to whole rounds of `--num_envs`. |
 | `--num_envs` | Environments simulated in parallel (default 1); see below. |
-| `--record --use_lerobot_recorder --lerobot_dataset_repo_id ${HF_USER}/<repo_name>` | Record into `datasets/${HF_USER}/<repo_name>`. Without `--record`, the state machine runs and nothing is saved. |
+| `--record --use_lerobot_recorder --lerobot_dataset_repo_id ${HF_USER}/<repo_name>` | Save successful demonstrations in `datasets/${HF_USER}/<repo_name>`. You can use `--attempt_log` without recording demonstrations. |
 | `--resume` | Append to an existing dataset with the same id. Its episodes count toward `--num_demos`. |
 | `--seed` | Random seed of the environment; by default the current time. |
 | `--headless` | Run without a window, which is faster. |
 
-For a wide run, add `--cup_positions wide` and use a separate dataset ID such as
-`${HF_USER}/cup-stacking-wide`. On `--resume`, repeat the same position option
-and pick a fresh seed. The script checks `meta/cup_positions.json` before
-appending. Start a new dataset if the file is missing or the settings differ.
+For a wide run, add `--cup_positions wide` (or `wide12`, optionally with
+`--cup_lighting wide` and `--cup_timing adaptive`) and use a separate dataset ID
+such as `${HF_USER}/cup-stacking-wide`. On `--resume`, repeat the same
+`--cup_positions`, `--cup_lighting`, and `--cup_timing` options and pick a
+fresh seed. The script checks `meta/cup_positions.json` before appending,
+writes a new session header with the new seed into `meta/attempts.jsonl`, and
+continues attempt numbering from the previous session. Start a new dataset if
+the file is missing or the settings differ.
 
-In each attempt, the state machine reads the object positions after the reset,
-moves through its phases (for example hover, approach, grasp, lift, move,
-lower, release), and judges the result with its own `check_success`. An
-attempt is aborted when an object falls below the table. The script prints
-`[Data Usage] <attempt>/<num_demos> success` or `fail` per attempt and the
-list of successful attempts at the end. Not every attempt succeeds, so the
-dataset usually has fewer episodes than `--num_demos`.
+After each reset, the state machine reads the object positions, runs its
+motion sequence and scores each attempt. The script prints `[Data Usage]`
+with the attempt number and result. LeRobot only saves successful attempts,
+so the dataset can contain fewer episodes than `--num_demos`.
 
-With `--num_envs N`, the N environments run one attempt each per round, side by
-side in one scene, each with its own randomized object positions, light and
-task wording. The state machine steps them together, and the round ends when
-it has finished its phases (or when an object falls in any environment). Each
-environment is then judged on its own: the round prints
-`Round done: <k>/<N> envs succeeded` and records the k successful episodes.
-More environments record faster until the GPU is full; each one renders its
-own cameras.
+With `--num_envs N`, each round runs N attempts in parallel. Each environment
+has its own object positions, lighting, task wording and cameras. For Cup
+Stacking, a cup below 0.80 m in its environment marks that attempt as failed
+and sets `aborted_fall` in the log. The others continue until the motion
+sequence ends or every environment has had a fall. For the other two tasks,
+a detected fall ends the whole round.
 
 ## 3. Record with keyboard teleoperation
 

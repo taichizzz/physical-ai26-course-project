@@ -103,6 +103,10 @@ def test_reject_swapped_dataset_and_partial_transfer(tmp_path):
     (dataset / "meta/cup_positions.json").write_text(json.dumps({"mode": "wide"}))
     with pytest.raises(ValueError, match="Expected the default"):
         check_cups.check_dataset(dataset, tmp_path / "checks", "default")
+    (dataset / "meta/cup_positions.json").write_text(json.dumps({"mode": "wide12"}))
+    check_cups.check_dataset(dataset, tmp_path / "checks_wide12", "wide")
+    with pytest.raises(ValueError, match="Expected the default"):
+        check_cups.check_dataset(dataset, tmp_path / "checks_default", "default")
     info = dataset / "meta/info.json"
     info.write_text(json.dumps({**json.loads(info.read_text()), "total_episodes": 2}))
     with pytest.raises(ValueError, match="expected 2"):
