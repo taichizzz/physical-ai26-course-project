@@ -39,9 +39,12 @@ parser.add_argument("--num_envs", type=int, default=1, help="Number of environme
 parser.add_argument("--task", type=str, required=True, help="Name of the task.")
 parser.add_argument(
     "--cup_positions",
-    choices=("default", "wide", "wide12"),
+    choices=("default", "wide", "wide12", "near12"),
     default="default",
-    help="Cup Stacking only. Use the original starts, a 20 cm square (wide), or a 24 cm square (wide12) per cup.",
+    help=(
+        "Cup Stacking only. Use the original starts, a 20 cm square (wide), a 24 cm square (wide12), "
+        "or wide12 with blue_cup restricted to the near band y in [6.36, 6.45] (near12)."
+    ),
 )
 parser.add_argument(
     "--cup_lighting",

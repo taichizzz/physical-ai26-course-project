@@ -3,9 +3,11 @@
 import json
 from pathlib import Path
 
-POSITION_MODES = ("default", "wide", "wide12")
+POSITION_MODES = ("default", "wide", "wide12", "near12")
 LIGHTING_MODES = ("default", "wide")
 TIMING_MODES = ("fixed", "adaptive")
+# Restricts blue_cup to y in [6.36, 6.45] around 6.48 (failing near-row starts plus 1 cm margin).
+NEAR12_BLUE_Y_OFFSETS = (-0.12, -0.03)
 WIDE_LIGHTING_INTENSITY = (2000.0, 9000.0)
 WIDE_LIGHTING_TEMPERATURE = (2800.0, 7000.0)
 
@@ -30,12 +32,14 @@ def configure(env_cfg, mode: str, lighting: str = "default", timing: str | None 
 
     params = resets[0].params
     ranges = params["pose_ranges"]
-    if mode in ("wide", "wide12"):
+    if mode in ("wide", "wide12", "near12"):
         half = 0.10 if mode == "wide" else 0.12
         env_cfg.scene.blue_cup.init_state.pos = (8.90, 6.48, 1.0)
         env_cfg.scene.pink_cup.init_state.pos = (9.10, 6.48, 1.0)
         for name in ("blue_cup", "pink_cup"):
             ranges[name] = {**ranges[name], "x": (-half, half), "y": (-half, half)}
+        if mode == "near12":
+            ranges["blue_cup"]["y"] = NEAR12_BLUE_Y_OFFSETS
 
     if lighting == "wide":
         from simulator.utils.domain_randomization import randomize_light

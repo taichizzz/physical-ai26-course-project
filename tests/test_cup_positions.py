@@ -224,6 +224,16 @@ def test_real_sampler_matches_default_and_public_eval(monkeypatch):
                     assert values.min() < low + 0.005 and values.max() > high - 0.005
             min_dist = torch.linalg.vector_norm(loc[:, 0] - loc[:, 1], dim=1).min().item()
             assert min_dist >= 0.11 - 1e-5
+
+        cfg_near = make_cfg()
+        cup_positions.configure(cfg_near, "near12")
+        loc_near = sample_resets(cfg_near)
+        assert loc_near[:, 0, 0].min() >= 8.78 - 1e-5 and loc_near[:, 0, 0].max() <= 9.02 + 1e-5
+        assert loc_near[:, 0, 1].min() >= 6.36 - 1e-5 and loc_near[:, 0, 1].max() <= 6.45 + 1e-5
+        assert loc_near[:, 0, 1].min() < 6.365 and loc_near[:, 0, 1].max() > 6.445
+        assert loc_near[:, 1, 0].min() >= 8.98 - 1e-5 and loc_near[:, 1, 0].max() <= 9.22 + 1e-5
+        assert loc_near[:, 1, 1].min() >= 6.36 - 1e-5 and loc_near[:, 1, 1].max() <= 6.60 + 1e-5
+        assert torch.linalg.vector_norm(loc_near[:, 0] - loc_near[:, 1], dim=1).min().item() >= 0.11 - 1e-5
     finally:
         if old_mod is not None:
             sys.modules["simulator.utils.domain_randomization"] = old_mod
@@ -685,6 +695,7 @@ def test_resume_checks_wide12_lighting_and_timing(monkeypatch, tmp_path):
     "flag,value",
     [
         ("--cup_positions", "wide12"),
+        ("--cup_positions", "near12"),
         ("--cup_lighting", "wide"),
         ("--cup_timing", "adaptive"),
     ],
@@ -1075,3 +1086,61 @@ def test_cup_falls_are_tracked_per_environment_and_reset_each_round(monkeypatch,
     calls = env.termination_manager.set_term_cfg.call_args_list
     masks = [call.args[1].func(env).tolist() for call in calls]
     assert [mask for mask in masks if any(mask)] == [[False, True], [True, True]]
+
+
+def test_near12_configure_resume_and_sampler(monkeypatch, tmp_path):
+    reset_fn = object()
+    light_fn = object()
+    monkeypatch.setitem(
+        sys.modules,
+        "simulator.utils.domain_randomization",
+        SimpleNamespace(reset_objects_apart=reset_fn, randomize_light=light_fn),
+    )
+
+    def make_cfg():
+        ranges = {
+            "blue_cup": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (0.0, 0.0)},
+            "pink_cup": {"x": (0.02, 0.05), "y": (0.02, 0.05), "z": (0.0, 0.0)},
+        }
+        return SimpleNamespace(
+            scene=SimpleNamespace(
+                blue_cup=SimpleNamespace(init_state=SimpleNamespace(pos=(8.95, 6.52, 1.0))),
+                pink_cup=SimpleNamespace(init_state=SimpleNamespace(pos=(9.07, 6.43, 1.0))),
+            ),
+            events=SimpleNamespace(
+                cups=SimpleNamespace(func=reset_fn, params={"pose_ranges": ranges, "min_distance": 0.11}),
+                rect_light=SimpleNamespace(
+                    func=light_fn,
+                    params={
+                        "asset_cfg": SimpleNamespace(name="rect_light"),
+                        "intensity_range": (4500.0, 5500.0),
+                        "color_temperature_range": (5300.0, 5900.0),
+                    },
+                ),
+            ),
+        )
+
+    cfg = make_cfg()
+    settings = cup_positions.configure(cfg, "near12", lighting="wide", timing="adaptive")
+    assert cfg.scene.blue_cup.init_state.pos == (8.90, 6.48, 1.0)
+    assert cfg.scene.pink_cup.init_state.pos == (9.10, 6.48, 1.0)
+    assert cfg.events.cups.params["pose_ranges"]["blue_cup"] == {
+        "x": (-0.12, 0.12),
+        "y": (-0.12, -0.03),
+        "z": (0.0, 0.0),
+    }
+    assert cfg.events.cups.params["pose_ranges"]["pink_cup"] == {
+        "x": (-0.12, 0.12),
+        "y": (-0.12, 0.12),
+        "z": (0.0, 0.0),
+    }
+    assert cfg.events.rect_light.params["intensity_range"] == (2000.0, 9000.0)
+    assert cfg.events.rect_light.params["color_temperature_range"] == (2800.0, 7000.0)
+    assert settings["mode"] == "near12"
+    assert settings["timing"] == "adaptive"
+
+    path = tmp_path / "cup_positions.json"
+    path.write_text(json.dumps(settings))
+    cup_positions.check_resume(path, cup_positions.configure(make_cfg(), "near12", lighting="wide", timing="adaptive"))
+    with pytest.raises(ValueError, match="--cup_positions near12"):
+        cup_positions.check_resume(path, cup_positions.configure(make_cfg(), "wide12", lighting="wide", timing="adaptive"))
